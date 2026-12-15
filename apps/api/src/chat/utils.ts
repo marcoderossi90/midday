@@ -1,4 +1,5 @@
 import { openai } from "@ai-sdk/openai";
+import { getLevantoChatTitleModel } from "@api/chat/levanto";
 import {
   generateText,
   type ModelMessage,
@@ -64,6 +65,21 @@ const titleSchema = z.object({
   title: z.string().describe("Concise 3-5 word conversation title"),
 });
 
+export const TITLE_INPUT_MAX_CHARS = 500;
+const TITLE_MAX_WORDS = 8;
+const SURROUNDING_QUOTES = /^["'`“”‘’«»]+|["'`“”‘’«»]+$/g;
+
+/**
+ * Strip surrounding quotes/whitespace. Returns `null` for empty titles or
+ * titles longer than 8 words so the caller's "no title" path is used.
+ */
+function cleanTitle(raw: string): string | null {
+  const title = raw.trim().replace(SURROUNDING_QUOTES, "").trim();
+  if (!title) return null;
+  if (title.split(/\s+/).length > TITLE_MAX_WORDS) return null;
+  return title;
+}
+
 /**
  * Generate a short title for a chat conversation from the user's message.
  * Returns `null` if generation fails or the input is empty.
@@ -74,13 +90,41 @@ export async function generateChatTitle(
   const trimmed = userText.trim();
   if (!trimmed) return null;
 
-  const { output: result } = await generateText({
-    model: openai("gpt-4o-mini"),
-    output: Output.object({ schema: titleSchema }),
-    prompt: `Generate a concise 3-5 word title for this conversation.\n\nUser: ${trimmed}`,
-  });
+  const prompt = `Generate a concise 3-5 word title for this conversation.\n\nUser: ${trimmed.slice(0, TITLE_INPUT_MAX_CHARS)}`;
 
-  return result?.title ?? null;
+  const levantoModel =
+    process.env.CHAT_TITLE_MODEL_PROVIDER === "levanto"
+      ? getLevantoChatTitleModel()
+      : null;
+
+  if (!levantoModel) {
+    const { output: result } = await generateText({
+      model: openai("gpt-4o-mini"),
+      output: Output.object({ schema: titleSchema }),
+      prompt,
+    });
+
+    return result?.title ?? null;
+  }
+
+  try {
+    const { output: result } = await generateText({
+      model: levantoModel,
+      output: Output.object({ schema: titleSchema }),
+      prompt,
+    });
+
+    return result?.title ? cleanTitle(result.title) : null;
+  } catch {
+    // Provider may reject/produce invalid structured output; retry as plain text
+    const { text } = await generateText({
+      model: levantoModel,
+      prompt: `${prompt}\n\nRespond with the title only, no quotes.`,
+    });
+
+    const firstLine = text.trim().split("\n")[0] ?? "";
+    return cleanTitle(firstLine);
+  }
 }
 
 /**
